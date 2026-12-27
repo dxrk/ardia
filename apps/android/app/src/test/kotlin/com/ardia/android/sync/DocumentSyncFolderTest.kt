@@ -12,9 +12,11 @@ import com.ardia.mobile.SyncFolderException
 import java.io.File
 import java.io.FileNotFoundException
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -60,6 +62,7 @@ class DocumentSyncFolderTest {
                 val cloud = cloud(notedAfter, uploadedAfter)
                 val folder = folder(NEXTCLOUD, cloud)
                 val written = runCatching { folder.write("scope.nns", sealed) }
+                if (written.isFailure) assertTrue(case, cloud.server.isEmpty())
                 cloud.finish()
                 if (written.isSuccess) {
                     succeeded++
@@ -69,24 +72,48 @@ class DocumentSyncFolderTest {
                     assertTrue(case, cloud.server.keys.all { it == "scope.nns" })
                 }
                 for (bytes in cloud.server.values) assertArrayEquals(case, sealed, bytes)
-                if (notedAfter <= 5) assertTrue(case, written.isSuccess)
+                assertEquals(case, notedAfter <= 5, written.isSuccess)
+                assertFalse(case, cloud.readTooEarly)
             }
         }
         assertTrue(succeeded > 0)
     }
 
     @Test
-    fun aFileThatIsReplacedInAFolderThatUploadsLaterHasOnlyTheNewContents() {
+    fun aWriteThatIsStoppedAnywhereLeavesNoUnfinishedFile() {
+        var stopped = 0
+        for (directlyOnThePhone in listOf(false, true)) {
+            for (at in 1..24) {
+                val case = "on the phone $directlyOnThePhone, stopped at call $at"
+                val cloud = if (directlyOnThePhone) cloud(notedAfter = 0, uploadedAfter = 0) else cloud(notedAfter = 2, uploadedAfter = 7)
+                val folder = folder(if (directlyOnThePhone) DocumentSyncFolder.DEVICE_STORAGE else NEXTCLOUD, cloud)
+                cloud.onCall = { if (it == at) folder.cancelAll() }
+                val written = runCatching { folder.write("scope.nns", sealed) }
+                if (written.isFailure) {
+                    stopped++
+                    assertTrue(case, written.exceptionOrNull() is SyncFolderException.TimedOut)
+                }
+                cloud.finish()
+                val until = System.nanoTime() + 10_000_000_000
+                while (!cloud.isWhole(sealed) && System.nanoTime() < until) Thread.sleep(5)
+                assertTrue(case, cloud.isWhole(sealed))
+                assertFalse(case, cloud.removedDuringUpload)
+                cloud.device.listFiles()?.forEach { it.delete() }
+            }
+        }
+        assertTrue(stopped > 10)
+    }
+
+    @Test
+    fun aFileThatIsThereAlreadyIsKeptInAFolderThatUploadsLater() {
         val cloud = cloud(notedAfter = 2, uploadedAfter = 4)
         val folder = folder(NEXTCLOUD, cloud)
         folder.write("scope.nns", sealed)
         cloud.finish()
-        val next = sealed.reversedArray()
-        folder.write("scope.nns", next)
+        assertThrows(SyncFolderException.Exists::class.java) { folder.write("scope.nns", sealed.reversedArray()) }
         cloud.finish()
         assertEquals(setOf("scope.nns"), cloud.server.keys)
-        assertArrayEquals(next, cloud.server["scope.nns"])
-        assertArrayEquals(next, folder.read("scope.nns", 1_000_000uL))
+        assertArrayEquals(sealed, folder.read("scope.nns", 1_000_000uL))
     }
 
     @Test
@@ -134,6 +161,10 @@ class UploadingFolder : DocumentsProvider() {
         val opened = ArrayList<String>()
         var refuses = false
         var overhead = 0L
+        var readTooEarly = false
+        var removedDuringUpload = false
+        var onCall: (Int) -> Unit = {}
+        private val calls = AtomicInteger()
         val names = LinkedHashMap<String, String>()
         val lengths = HashMap<String, Long>()
         val kept = HashMap<String, File>()
@@ -145,12 +176,22 @@ class UploadingFolder : DocumentsProvider() {
         fun local(name: String) = File(device, name)
 
         fun call() {
+            onCall(calls.incrementAndGet())
+            advance()
+        }
+
+        @Synchronized
+        fun isWhole(bytes: ByteArray) = server.values.all { it.contentEquals(bytes) }
+
+        @Synchronized
+        private fun advance() {
             val current = writing ?: return
             if (current.calls >= notedAfter) note(current)
             if (current.calls >= uploadedAfter) upload(current)
             current.calls++
         }
 
+        @Synchronized
         fun finish() {
             val current = writing ?: return
             note(current)
@@ -173,6 +214,7 @@ class UploadingFolder : DocumentsProvider() {
             kept.remove(current.id)
         }
 
+        @Synchronized
         fun create(name: String): String {
             val id = "account/${next++}"
             names[id] = name
@@ -181,6 +223,7 @@ class UploadingFolder : DocumentsProvider() {
             return id
         }
 
+        @Synchronized
         fun openToWrite(id: String): File {
             finish()
             val name = names.getValue(id)
@@ -188,7 +231,9 @@ class UploadingFolder : DocumentsProvider() {
             return local(name).also { writing = Writing(id, name, it) }
         }
 
+        @Synchronized
         fun openToRead(id: String): File {
+            if (writing?.let { it.id == id && !it.noted } == true) readTooEarly = true
             kept[id]?.takeIf { it.exists() }?.let { return it }
             val name = names.getValue(id)
             val bytes = server[name] ?: throw FileNotFoundException(name)
@@ -199,6 +244,7 @@ class UploadingFolder : DocumentsProvider() {
             }
         }
 
+        @Synchronized
         fun rename(id: String, name: String) {
             val old = names.getValue(id)
             server[name] = server.remove(old) ?: throw FileNotFoundException(old)
@@ -209,7 +255,9 @@ class UploadingFolder : DocumentsProvider() {
             }
         }
 
+        @Synchronized
         fun delete(id: String) {
+            if (writing?.let { it.id == id && it.noted } == true) removedDuringUpload = true
             server.remove(names.remove(id) ?: throw FileNotFoundException(id))
             kept.remove(id)?.delete()
         }
