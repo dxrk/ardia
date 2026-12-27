@@ -26,6 +26,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 class DocumentSyncFolder(
     private val resolver: ContentResolver,
@@ -92,8 +93,7 @@ class DocumentSyncFolder(
         val existing = children(parentPath, parent)[wanted]
         if (existing?.directory == true) throw AlreadyThere()
         if (!storesAtOnce) {
-            if (existing != null) deleteDocument(existing.id)
-            listings.remove(parentPath)
+            if (existing != null) throw AlreadyThere()
             writeInPlace(parent, parentPath, wanted, bytes)
             return@guarded
         }
@@ -113,7 +113,7 @@ class DocumentSyncFolder(
                 }
             }
         } finally {
-            if (placed == null) runCatching { deleteDocument(staging.id) }
+            if (placed == null) discard(document(staging.id))
             listings.remove(parentPath)
         }
         val landed = placed
@@ -128,7 +128,7 @@ class DocumentSyncFolder(
             proven = true
         } finally {
             if (!proven) {
-                runCatching { deleteDocument(landed.id) }
+                discard(document(landed.id))
                 listings.remove(parentPath)
             }
         }
@@ -164,26 +164,33 @@ class DocumentSyncFolder(
     private fun writeInPlace(parent: String, parentPath: String, wanted: String, bytes: ByteArray) {
         val target = children(parentPath, parent)[wanted] ?: create(parent, wanted, directory = false).also { listings.remove(parentPath) }
         if (target.name != wanted || target.directory) {
-            runCatching { deleteDocument(target.id) }
+            discard(document(target.id))
             listings.remove(parentPath)
             throw IOException("the folder named the file differently")
         }
-        var proven = false
+        var keeps = false
         try {
             writeDocument(target.id, bytes)
+            keeps = true
             awaitTaken(target.id, bytes.size.toLong())
             prove(target.id, bytes)
-            proven = true
+        } catch (broken: NotProven) {
+            keeps = false
+            throw broken
         } finally {
-            if (!proven) runCatching { deleteDocument(target.id) }
+            if (!keeps) discard(document(target.id))
             listings.remove(parentPath)
         }
     }
 
     private fun awaitTaken(id: String, size: Long) {
-        for (wait in PROOF_WAITS_MS) {
+        for (wait in PROOF_WAITS_MS + listOf(-1L)) {
             val item = timed { signal -> query(document(id), signal) }
             if (item != null && (!item.sizeKnown || item.size == size)) return
+            if (wait < 0) {
+                if (item == null || item.size == 0L) throw NotProven()
+                return
+            }
             if (cancelled) throw Stopped()
             pause(wait)
         }
@@ -287,10 +294,36 @@ class DocumentSyncFolder(
         }
     }
 
-    private fun create(parent: String, name: String, directory: Boolean): Item = timed { signal ->
+    private fun create(parent: String, name: String, directory: Boolean): Item {
         val mime = if (directory) Document.MIME_TYPE_DIR else SEALED_MIME
-        val made = DocumentsContract.createDocument(resolver, document(parent), mime, name) ?: throw IOException("the folder refused a new item")
-        query(made, signal) ?: throw IOException("the folder lost a new item")
+        val handed = AtomicReference<Uri?>()
+        try {
+            return timed { signal ->
+                val made = DocumentsContract.createDocument(resolver, document(parent), mime, name) ?: throw IOException("the folder refused a new item")
+                if (!handed.compareAndSet(null, made)) {
+                    if (!directory) DocumentsContract.deleteDocument(resolver, made)
+                    throw Stopped()
+                }
+                query(made, signal) ?: throw IOException("the folder lost a new item")
+            }
+        } catch (failed: IOException) {
+            val made = handed.getAndSet(Uri.EMPTY)
+            if (made != null && !directory) discard(made)
+            throw failed
+        }
+    }
+
+    private fun discard(uri: Uri) {
+        val removal = workers.submit(Callable { DocumentsContract.deleteDocument(resolver, uri) })
+        try {
+            removal.get(minOf(timeoutMs, CLEANUP_TIMEOUT_MS), TimeUnit.MILLISECONDS)
+        } catch (failed: ExecutionException) {
+            Log.w(TAG, "sync.folder.discard ${failed.cause?.javaClass?.simpleName.orEmpty()}")
+        } catch (late: TimeoutException) {
+            Log.w(TAG, "sync.folder.discard late")
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     private fun rename(id: String, name: String): Item = timed { signal ->
@@ -308,7 +341,7 @@ class DocumentSyncFolder(
     }
 
     private fun writeDocument(id: String, bytes: ByteArray) {
-        timed<Unit> { signal ->
+        timed<Unit>(stoppable = false) { signal ->
             val descriptor = resolver.openFileDescriptor(document(id), "wt", signal) ?: throw FileNotFoundException(id)
             descriptor.use {
                 FileOutputStream(it.fileDescriptor).let { out ->
@@ -392,13 +425,13 @@ class DocumentSyncFolder(
         return SyncFolderException.Unavailable()
     }
 
-    private fun <T> timed(block: (CancellationSignal) -> T): T {
+    private fun <T> timed(stoppable: Boolean = true, block: (CancellationSignal) -> T): T {
         if (cancelled) throw Stopped()
         val signal = CancellationSignal()
         val future = workers.submit(Callable { block(signal) })
-        running[signal] = future
+        if (stoppable) running[signal] = future
         try {
-            if (cancelled) {
+            if (stoppable && cancelled) {
                 signal.cancel()
                 future.cancel(true)
                 throw Stopped()
@@ -453,6 +486,7 @@ class DocumentSyncFolder(
         const val DEVICE_STORAGE = "com.android.externalstorage.documents"
         private const val TAG = "ArdiaSync"
         const val DEFAULT_TIMEOUT_MS = 20_000L
+        private const val CLEANUP_TIMEOUT_MS = 5_000L
         const val STAGING_SUFFIX = ".ardia-partial"
         const val SEALED_MIME = "application/octet-stream"
         private const val STALE_STAGING_MS = 15L * 60_000
